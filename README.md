@@ -23,13 +23,22 @@ Authenticate `gh` to verify PR information.
 
 | Color | Meaning |
 |---|---|
-| 🔴 Red | Your merged PRs whose local commit differs from the PR head. |
-| 🟢 Green | Your merged PRs whose local commit matches the PR head. |
-| 🟣 Purple | Local branches with another or unknown PR author. |
+| 🔴 Red | Your local creations without a verified merged tip. |
+| 🟢 Green | Your local creations whose tip matches the head of a merged PR. |
+| 🟣 Purple | Imported remote copies, branches created locally by another user, or unknown ownership. |
 
-Each entry shows its status, commit age, PR author and last commit author.
+Each entry shows its status, remote/PR details, commit age, and either its **local creator** or `Branch origin: TRACKED REMOTE COPY`.
+
+Ownership uses retained local reflog records and your Git email, **not PR or commit authors**.
+
+- A branch created from its current remote upstream with the same name is classified as a remote copy.
+- A differently named branch uses its recorded local creator.
+- Missing creation records produce `Unknown`.
+
+This identifies local origin, not who originally created the remote branch.
 
 Branches without remote tracking or with unavailable remotes are also included.
+Remote copies and branches created by other users can appear even with open or unmerged PRs.
 
 ## ✅ How it works
 
@@ -40,7 +49,11 @@ Branches without remote tracking or with unavailable remotes are also included.
 5. If deletion fails, an additional `FORCE` confirmation is required.
 
 Empty or invalid `YES / NO` answers repeat the question.
-Press Enter during branch selection to cancel.
+Incorrect `FORCE` answers also repeat the question.
+
+Press Enter during branch selection to cancel, or at `FORCE` to keep those branches.
+
+Current branches, branches used in worktrees, common main branches and known remote default branches are excluded.
 
 ## 🧪 Preview
 
@@ -52,7 +65,8 @@ Actual results can differ.
 ## ⚠️ Keep in mind
 
 - Deletion affects local branches only.
-- Another author's PR may still contain your additional local commits.
+- Colors describe cleanup groups, not a guarantee of safe deletion.
+- Imported copies may contain additional unpublished local commits.
 - No automatic backup or rollback is created.
-- Deleting a branch can leave local commits without a reference.
+- Deletion can leave commits without a reference; recovery is not guaranteed.
 - Confirm `FORCE` only when you accept that risk.
