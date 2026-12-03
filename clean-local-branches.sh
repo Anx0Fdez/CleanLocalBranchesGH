@@ -64,39 +64,47 @@ HOW IT WORKS
      Reuse PR results and normally make one PR request per tracking branch.
   2. List merged branches, deleted remote branches, branches without
      remote tracking or an identifiable PR, branches on unavailable remotes,
-     and branches with a PR authored by another user.
-     Each branch shows its tip commit age (e.g. 3h ago) and commit author.
+     same-name remote copies and branches created locally by another user.
+     Each branch shows its tip commit age and local creator or remote-copy origin.
   3. Enter branch numbers separated by spaces, for example: 1 3.
   4. Review the red HIGH RISK group and enter YES / NO.
   5. Review the green MERGED group and enter YES / NO.
-  6. Review the purple OTHER / UNKNOWN AUTHORS group and enter YES / NO.
+  6. Review the purple REMOTE COPIES / OTHER / UNKNOWN group and enter YES / NO.
      Only accepted groups proceed to local deletion.
      Empty or invalid answers repeat the current YES / NO prompt.
   7. If normal deletion fails, type FORCE at the additional confirmation
      to allow forced local deletion.
+     Invalid answers repeat the FORCE prompt; Enter keeps the branches.
 
 SAFETY
 --------------------------------------------------------------------------------
   - Green MERGED: the local tip matches the head commit of a merged PR.
-  - Red HIGH RISK: your local tip differs from the merged PR.
-  - Purple OTHER / UNKNOWN AUTHORS: local branches by other or unknown
-    PR authors, compared with your GitHub user.
-    Open PRs and PRs closed without merging are included for other authors.
+  - Red HIGH RISK: your local branches without a verified merged tip.
+  - Purple REMOTE COPIES / OTHER / UNKNOWN: same-name remote tracking copies,
+    branches created locally by someone else, or unverified creator ownership.
+    Open PRs and PRs closed without merging are included for remote copies
+    and other local creators.
   - Labels describe branch/PR status; colors identify cleanup groups.
-  - Without an identifiable PR, the PR author is unknown.
+  - Local creator comes from a retained branch creation or copy reflog event.
+    PR and commit authors do not determine creator ownership.
+    Missing creation records produce Unknown; no creator is inferred.
+    A creation event from the current remote upstream, with the same branch
+    name, is classified as TRACKED REMOTE COPY instead of your own creation.
+    A differently named branch still uses its recorded local creator.
+    This origin rule does not identify the original remote branch creator.
+    Changing Git user.email can change whether a creator is recognized as yours.
   - NO PR FOUND: no PR matched this branch in its tracking repository.
   - No remote tracking does not prove a branch was never published.
-  - For your PRs or unknown authors, open PRs and PRs closed without merging
-    are skipped when their status can be verified.
-  - REMOTE UNAVAILABLE: remote metadata, PR status and author cannot be verified.
-    These local branches are included in the purple
-    OTHER / UNKNOWN AUTHORS group.
-  - PR UNAVAILABLE: the PR lookup failed; merge status and author are unknown.
+  - For your own local creations or unknown creator ownership, open PRs and
+    PRs closed without merging are skipped when their status can be verified.
+  - REMOTE UNAVAILABLE: required remote metadata and PR status are unavailable.
+    The local creator can still be read from the local reflog.
+  - PR UNAVAILABLE: the PR lookup failed; merge status is unverified.
   - TIP DIFFERS: the local tip differs from the merged PR; it may be behind
     or ahead. This alone does not prove local-only changes.
   - Main branches, known remote default branches and branches used in worktrees
     are skipped.
-  - Colors are disabled for TERM=dumb or when NO_COLOR is set.
+  - Colors are disabled for TERM=dumb or when NO_COLOR has a non-empty value.
   - Press Enter at branch selection to cancel, or at FORCE to keep branches.
   - Forced deletion may leave unpublished local commits without a branch.
   - Preview predicts normal deletion from current commit ancestry, then simulates
@@ -107,7 +115,8 @@ REQUIREMENTS
 --------------------------------------------------------------------------------
   Bash 4+, Git, GitHub CLI (gh) and date.
   Preview and cleanup require an interactive terminal.
-  GitHub authentication is needed to verify PR status and authors.
+  GitHub authentication is needed to verify PR status.
+  Git user.email is used to recognize your local branch creations.
   Branches on unavailable remotes can still be selected for local deletion.
   Help only prints this text; it performs no Git or GitHub operations.'
 }
@@ -133,10 +142,9 @@ root=$(git -C "$script_dir" rev-parse --show-toplevel) \
     || fail "The script must be stored inside its Git repository."
 cd -- "$root"
 
-declare -A loaded hosts repositories defaults heads chosen protected_defaults viewers
+declare -A loaded hosts repositories defaults heads chosen protected_defaults
 declare -a branches=() commits=() commit_dates=() reasons=() risks=() statuses=()
-declare -a pr_authors=()
-declare -a commit_authors=()
+declare -a local_creators=() creator_relations=()
 declare -a selected=() confirmed=() failed=() choices=()
 declare -a merged_selected=() risk_selected=() other_selected=()
 declare -a red_order=() green_order=() purple_order=()
@@ -160,12 +168,50 @@ group_colors[other]=$color_other
 
 classify_branch() {
     local index=$1
-    if [[ "${pr_authors[$index]}" == Unknown || "${risks[$index]}" == other ]]; then
+    if [[ "${creator_relations[$index]}" != self ]]; then
         printf 'other'
     elif [[ "${risks[$index]}" == merged ]]; then
         printf 'merged'
     else
         printf 'high_risk'
+    fi
+}
+
+load_local_creator() {
+    local branch=$1 remote=$2 remote_ref=$3 record
+    local creator_name creator_email creator_subject creation_source
+    local_creator="Unknown"
+    creator_relation=unknown
+
+    record=$(git reflog show --max-count=1 --extended-regexp \
+        --grep-reflog='^(branch: Created from |Branch: copied )' \
+        --format='%gn%x1f%ge%x1f%gs' "refs/heads/$branch" 2>/dev/null) || return 0
+    [[ -n "$record" ]] || return 0
+    IFS=$'\x1f' read -r creator_name creator_email creator_subject <<< "$record"
+
+    if [[ "$creator_subject" == "branch: Created from "* ]]; then
+        creation_source=${creator_subject#"branch: Created from "}
+        if [[ -n "$remote" && "$remote" != "." &&
+              "$remote_ref" == "refs/heads/$branch" &&
+              ( "$creation_source" == "$remote/$branch" ||
+                "$creation_source" == "remotes/$remote/$branch" ||
+                "$creation_source" == "refs/remotes/$remote/$branch" ) ]]; then
+            creator_relation=remote_copy
+            return 0
+        fi
+    fi
+
+    creator_name=${creator_name//[[:cntrl:]]/?}
+    [[ -n "$creator_name" && -n "$creator_email" &&
+       "$creator_email" != *[[:cntrl:]]* ]] || return 0
+    local_creator=$creator_name
+
+    if [[ -n "$local_user_email" ]]; then
+        if [[ "${creator_email,,}" == "${local_user_email,,}" ]]; then
+            creator_relation=self
+        else
+            creator_relation=other
+        fi
     fi
 }
 
@@ -180,7 +226,7 @@ lookup_pr() {
                     (if .state == "open" then "OPEN"
                      elif .merged_at != null then "MERGED"
                      else "CLOSED" end),
-                    (.number | tostring), (.user.login // "-"), (.head.sha // "-")
+                    (.number | tostring), (.head.sha // "-")
                 ] | join("\u001f");
             if length == 0 then "NONE"
             elif any(.[]; .state == "open") then
@@ -213,7 +259,7 @@ lookup_pr() {
 }
 
 load_remote() {
-    local remote=$1 url address host repository default_branch remote_heads current_user
+    local remote=$1 url address host repository default_branch remote_heads
 
     url=$(git remote get-url "$remote" 2>/dev/null) || return 1
     url=${url%/}
@@ -242,13 +288,6 @@ load_remote() {
 
     [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
     [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
-
-    if [[ -z "${viewers[$host]:-}" ]]; then
-        current_user=$(gh api --method GET --hostname "$host" \
-            user --jq '.login // empty' 2>/dev/null) || return 1
-        [[ -n "$current_user" ]] || return 1
-        viewers[$host]=$current_user
-    fi
 
     default_branch=$(gh api --method GET --hostname "$host" \
         "repos/$repository" --jq '.default_branch' 2>/dev/null) || return 1
@@ -307,6 +346,10 @@ if [[ "$preview" == true ]]; then
     mode_label="PREVIEW - no deletion"
 fi
 printf 'Repository: %s\nMode:       %s\n' "$root" "$mode_label"
+local_user_email=$(git config --get user.email 2>/dev/null) || local_user_email=""
+if [[ -z "$local_user_email" ]]; then
+    printf 'Git user.email is unavailable; local creator ownership will be unknown.\n'
+fi
 
 remote_default_refs=$(git for-each-ref \
     --format='%(refname:strip=2)%1f%(symref)' refs/remotes) \
@@ -323,18 +366,17 @@ done <<< "$remote_default_refs"
 
 reference_time=$(date +%s) || fail "Cannot read current time."
 refs=$(git for-each-ref \
-    --format='%(refname:short)%1f%(objectname)%1f%(worktreepath)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(committerdate:unix)%1f%(authorname)' \
+    --format='%(refname:short)%1f%(objectname)%1f%(worktreepath)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(committerdate:unix)' \
     refs/heads) || fail "Cannot list local branches."
 
-while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date commit_author; do
+while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date; do
     commit_date=$(format_commit_age "$commit_date" "$reference_time")
-    commit_author=${commit_author//[[:cntrl:]]/?}
-    commit_author=${commit_author:-Unknown}
     [[ -n "$branch" && -z "$worktree" ]] || continue
     case "$branch" in
         main|master|develop|development) continue ;;
     esac
     [[ -z "${protected_defaults[$branch]:-}" ]] || continue
+    load_local_creator "$branch" "$remote" "$remote_ref"
     if [[ -z "$remote" || "$remote" == "." ]]; then
         branches+=("$branch")
         commits+=("$commit")
@@ -342,8 +384,8 @@ while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date c
         reasons+=("NO REMOTE TRACKING; publication and merge status unverified")
         risks+=(local)
         statuses+=("NO TRACKING")
-        pr_authors+=("Unknown")
-        commit_authors+=("$commit_author")
+        local_creators+=("$local_creator")
+        creator_relations+=("$creator_relation")
         continue
     fi
     [[ "$remote_ref" == refs/heads/* ]] || continue
@@ -369,8 +411,8 @@ while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date c
         reasons+=("$remote: repository or API unavailable; merge not verified")
         risks+=(unverified)
         statuses+=("REMOTE UNAVAILABLE")
-        pr_authors+=("Unknown")
-        commit_authors+=("$commit_author")
+        local_creators+=("$local_creator")
+        creator_relations+=("$creator_relation")
         continue
     fi
 
@@ -380,29 +422,26 @@ while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date c
 
     lookup_pr "$host" "$repository" "$remote_branch"
 
-    IFS=$'\x1f' read -r pr_state pr_number pr_author pr_head <<< "$pr"
-    other_author=false
-    if [[ -n "$pr_author" && "$pr_author" != "-" &&
-          "${pr_author,,}" != "${viewers[$host],,}" ]]; then
-        other_author=true
-    fi
+    IFS=$'\x1f' read -r pr_state pr_number pr_head <<< "$pr"
 
     risk=unverified
     status="UNVERIFIED"
     case "$pr_state" in
         OPEN)
-            if [[ "$other_author" != true ]]; then
-                printf 'Skipping %s: OPEN PR #%s; PR author: %s.\n' \
-                    "$branch" "$pr_number" "${pr_author:-Unknown}"
+            if [[ "$creator_relation" != other &&
+                  "$creator_relation" != remote_copy ]]; then
+                printf 'Skipping %s: OPEN PR #%s; local creator: %s.\n' \
+                    "$branch" "$pr_number" "$local_creator"
                 continue
             fi
             reason="OPEN PR #$pr_number"
             status="OPEN PR"
             ;;
         CLOSED)
-            if [[ "$other_author" != true ]]; then
-                printf 'Skipping %s: unmerged CLOSED PR #%s; PR author: %s.\n' \
-                    "$branch" "$pr_number" "${pr_author:-Unknown}"
+            if [[ "$creator_relation" != other &&
+                  "$creator_relation" != remote_copy ]]; then
+                printf 'Skipping %s: unmerged CLOSED PR #%s; local creator: %s.\n' \
+                    "$branch" "$pr_number" "$local_creator"
                 continue
             fi
             reason="CLOSED #$pr_number; not merged"
@@ -439,9 +478,6 @@ while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date c
     if [[ "$pr_state" == NONE ]]; then
         reason+="; merge not verified"
     fi
-    if [[ "$other_author" == true ]]; then
-        risk=other
-    fi
 
     index=${#branches[@]}
     branches+=("$branch")
@@ -450,11 +486,8 @@ while IFS=$'\x1f' read -r branch commit worktree remote remote_ref commit_date c
     reasons+=("$remote: $reason")
     risks+=("$risk")
     statuses+=("$status")
-    if [[ -z "$pr_author" || "$pr_author" == "-" ]]; then
-        pr_author="Unknown"
-    fi
-    pr_authors+=("$pr_author")
-    commit_authors+=("$commit_author")
+    local_creators+=("$local_creator")
+    creator_relations+=("$creator_relation")
 done <<< "$refs"
 
 if (( ${#branches[@]} == 0 )); then
@@ -475,11 +508,11 @@ done
 display_order=("${red_order[@]}" "${green_order[@]}" "${purple_order[@]}")
 
 print_heading "1. SELECT LOCAL BRANCHES"
-printf '%sHIGH RISK%s: your local tip differs from the merged PR.\n' \
+printf '%sHIGH RISK%s: your local branches without a verified merged tip.\n' \
     "$color_danger" "$color_reset"
 printf '%sMERGED%s: local tip verified against a merged PR.\n' \
     "$color_merged" "$color_reset"
-printf '%sOTHER / UNKNOWN AUTHORS%s: local branches by other or unknown authors.\n' \
+printf '%sREMOTE COPIES / OTHER / UNKNOWN%s: remote copies or other/unverified local creators.\n' \
     "$color_other" "$color_reset"
 printf '\nAvailable branches: %s\n\n' "${#branches[@]}"
 display_number=0
@@ -490,9 +523,13 @@ for index in "${display_order[@]}"; do
     color=${group_colors[$group]}
     printf '  %s[%2d] (%s) %s%s\n' "$color" \
         "$display_number" "${statuses[$index]}" "${branches[$index]}" "$color_reset"
-    printf '       %s\n       Last commit: %s\n       PR author: %s\n       Commit author: %s\n\n' \
-        "${reasons[$index]}" "${commit_dates[$index]}" \
-        "${pr_authors[$index]}" "${commit_authors[$index]}"
+    printf '       %s\n       Last commit: %s\n' \
+        "${reasons[$index]}" "${commit_dates[$index]}"
+    if [[ "${creator_relations[$index]}" == remote_copy ]]; then
+        printf '       Branch origin: TRACKED REMOTE COPY\n\n'
+    else
+        printf '       Local creator: %s\n\n' "${local_creators[$index]}"
+    fi
 done
 
 printf 'Choose numbers separated by spaces (e.g. 1 3 7).\nPress Enter to cancel.\n> '
@@ -530,7 +567,7 @@ for group in high_risk merged other; do
         question="Do you want to delete these merged LOCAL branches?"
     elif [[ "$group" == other ]]; then
         group_indices=("${other_selected[@]}")
-        question="Do you want to delete these local branches by other or unknown authors?"
+        question="Do you want to delete these imported LOCAL branches or branches with other/unknown creators?"
     else
         group_indices=("${risk_selected[@]}")
         question="Do you want to delete these HIGH RISK LOCAL branches?"
@@ -631,8 +668,22 @@ if (( ${#failed[@]} > 0 )); then
 
     print_heading "${color_danger}FORCE DELETE: ADDITIONAL CONFIRMATION${color_reset}"
     printf '%s\n' "$force_summary"
-    printf 'Type FORCE to confirm.\nPress Enter to keep these branches.\n> '
-    if IFS= read -r confirmation && [[ "$confirmation" == FORCE ]]; then
+    while true; do
+        printf 'Type FORCE to confirm.\nPress Enter to keep these branches.\n> '
+        if ! IFS= read -r confirmation; then
+            confirmation=""
+            break
+        fi
+        case "$confirmation" in
+            FORCE|"")
+                break
+                ;;
+            *)
+                printf 'Invalid answer. Please type FORCE or press Enter.\n'
+                ;;
+        esac
+    done
+    if [[ "$confirmation" == FORCE ]]; then
         for index in "${failed[@]}"; do
             if ! unchanged_and_unused "$index"; then
                 printf 'Kept %s: branch changed or is in use.\n' \
